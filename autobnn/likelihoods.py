@@ -12,14 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-# Modified for barrier-extraction: added known heteroscedastic-noise Gaussian
-# likelihood.
 """Likelihood models for Bayesian Neural Networks."""
 
 import dataclasses
 from typing import Any
 import jax
-import jax.numpy as jnp
 from tensorflow_probability.substrates.jax.bijectors import softplus as softplus_lib
 from tensorflow_probability.substrates.jax.distributions import distribution as distribution_lib
 from tensorflow_probability.substrates.jax.distributions import inflated as inflated_lib
@@ -162,18 +159,19 @@ class NormalLikelihoodKnownNoise(LikelihoodModel):
   """
 
   @jax.named_call
-  def log_likelihood(
-      self, params, nn_out: jax.Array, observations: jax.Array
-  ) -> jax.Array:
+  def log_likelihood(self, params, nn_out: jax.Array, observations: jax.Array) -> jax.Array:
     y = observations[..., [0]]
     sigma = observations[..., [1]]
-    sigma = jnp.maximum(sigma, 1e-12)
+
+    # Optional safety: ensure strictly positive scale (avoid NaNs).
+    # If your sigma is guaranteed >0 you can omit this.
+    sigma = jax.nn.softplus(sigma)  # or: jnp.maximum(sigma, 1e-12) if you prefer
 
     return normal_lib.Normal(loc=nn_out, scale=sigma).log_prob(y)
 
 
 NAME_TO_LIKELIHOOD_MODEL = {
-    'normal_likelihood_known_noise': NormalLikelihoodKnownNoise,
+    'normal_likelihood_known_noise': NormalLikelihoodKnownNoise,   # <--- addition
     'normal_likelihood_logistic_noise': NormalLikelihoodLogisticNoise,
     'bounded_normal_likelihood_logistic_noise': (
         BoundedNormalLikelihoodLogisticNoise

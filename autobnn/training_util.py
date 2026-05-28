@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-# Modified for barrier-extraction: added optional third-derivative penalty
-# support to MCMC log densities.
 """Utilities for training BNNs."""
 
 import functools
@@ -108,62 +106,53 @@ def _make_bayeux_model(
     penalty_y_scale: float = 1.0,
     penalty_y_shift: float = 0.0,
 ):
-  """Use a Bayeux model to fit a BNN."""
-  # We can't import bayeux at the file level because it would create a
-  # circular dependency: autobnn imports bayeux imports tfp:jax which in turn
-  # imports (through __init__.py files) autobnn.
-  import bayeux as bx  # pylint:disable=g-bad-import-order,g-import-not-at-top
+    import bayeux as bx
 
-  transform, inverse_transform, ildj = util.make_transforms(net)
+    transform, inverse_transform, ildj = util.make_transforms(net)
 
-  @jax.jit
-  def _init(rand_seed):
-    return net.init(rand_seed, x_train)
+    @jax.jit
+    def _init(rand_seed):
+        return net.init(rand_seed, x_train)
 
-  initial_state = jax.vmap(_init)(jax.random.split(seed, num_particles))
-  # It is okay to reuse the initial_state[0] as the test point, as Bayeux only
-  # uses it to figure out the treedef.
-  test_point = jax.tree.map(lambda t: t[0], initial_state)
+    initial_state = jax.vmap(_init)(jax.random.split(seed, num_particles))
+    test_point = jax.tree.map(lambda t: t[0], initial_state)
 
-  def add_penalty(params):
-    if penalty_x_grid is None or penalty_lambda <= 0.0:
-      return 0.0
-    return third_derivative_penalty_on_grid(
-        net=net,
-        params=params,
-        x_grid=penalty_x_grid,
-        lam=penalty_lambda,
-        use_sigma_space=penalty_use_sigma_space,
-        y_scale=penalty_y_scale,
-        y_shift=penalty_y_shift,
+    def add_penalty(params):
+        if penalty_x_grid is None or penalty_lambda <= 0.0:
+            return 0.0
+        return third_derivative_penalty_on_grid(
+            net=net,
+            params=params,
+            x_grid=penalty_x_grid,
+            lam=penalty_lambda,
+            use_sigma_space=penalty_use_sigma_space,
+            y_scale=penalty_y_scale,
+            y_shift=penalty_y_shift,
+        )
+
+    if for_vi:
+        def log_density(params, *, seed=None):
+            del seed
+            p = {'params': jax.tree.map(lambda x: x[0, ...], params)}
+            return (
+                net.log_prob(p, data=x_train, observations=y_train)
+                - add_penalty(p)
+            )
+    else:
+        def log_density(params):
+            return (
+                net.log_prob(params, data=x_train, observations=y_train)
+                - add_penalty(params)
+            )
+
+    return bx.Model(
+        log_density=jax.jit(log_density),
+        test_point=test_point,
+        initial_state=initial_state,
+        transform_fn=transform,
+        inverse_transform_fn=inverse_transform,
+        inverse_log_det_jacobian=ildj,
     )
-
-  if for_vi:
-
-    def log_density(params, *, seed=None):
-      # The TFP VI machinery tries passing in a `seed` parameter, splats
-      # dictionaries that are used for arguments, and adds a batch dimension
-      # of size [1] to the start, so we undo all of that.
-      del seed
-      p = {'params': jax.tree.map(lambda x: x[0, ...], params)}
-      return net.log_prob(p, data=x_train, observations=y_train) - add_penalty(
-          p
-      )
-
-  else:
-
-    def log_density(params):
-      return net.log_prob(
-          params, data=x_train, observations=y_train
-      ) - add_penalty(params)
-
-  return bx.Model(
-      log_density=jax.jit(log_density),
-      test_point=test_point,
-      initial_state=initial_state,
-      transform_fn=transform,
-      inverse_transform_fn=inverse_transform,
-      inverse_log_det_jacobian=ildj)
 
 
 @jax.named_call
@@ -255,59 +244,35 @@ def fit_bnn_mcmc(
     penalty_y_scale: float = 1.0,
     penalty_y_shift: float = 0.0,
     **sampler_kwargs,
-) -> Tuple[PyTree, dict[str, jax.Array]]:
-  """Use an MCMC estimator to fit a BNN."""
-  sampler_kwargs['num_chains'] = num_chains
-  sampler_kwargs['num_samples'] = num_draws
-  sampler_kwargs['return_pytree'] = True
-  distributed = sampler_kwargs.pop('distributed', 0)
-  chain_method = _chain_method_from_distributed(distributed)
+):
+    sampler_kwargs['num_chains'] = num_chains
+    sampler_kwargs['num_samples'] = num_draws
+    sampler_kwargs['return_pytree'] = True
 
-  model_seed, mcmc_seed = jax.random.split(seed)
-  model = _make_bayeux_model(
-      net,
-      model_seed,
-      x_train,
-      y_train,
-      num_chains,
-      penalty_x_grid=penalty_x_grid,
-      penalty_lambda=penalty_lambda,
-      penalty_use_sigma_space=penalty_use_sigma_space,
-      penalty_y_scale=penalty_y_scale,
-      penalty_y_shift=penalty_y_shift,
-  )
+    model_seed, mcmc_seed = jax.random.split(seed)
+    model = _make_bayeux_model(
+        net, model_seed, x_train, y_train, num_chains,
+        penalty_x_grid=penalty_x_grid,
+        penalty_lambda=penalty_lambda,
+        penalty_use_sigma_space=penalty_use_sigma_space,
+        penalty_y_scale=penalty_y_scale,
+        penalty_y_shift=penalty_y_shift,
+    )
 
-  params = model.mcmc.numpyro_nuts(  # pytype: disable=attribute-error
-      seed=mcmc_seed,
-      chain_method=chain_method,
-      **sampler_kwargs)
+    print("Using custom MCMC NUTS")
+    idx = sampler_kwargs['distributed']
+    distribution_scheme = ["sequential", "vectorized", "parallel"]
+    params = model.mcmc.numpyro_nuts(
+        seed=mcmc_seed,
+        chain_method=distribution_scheme[idx],
+        **sampler_kwargs
+    )
 
-  # TODO(colcarroll): This function should instead reliably return `params`
-  # with shape (num_chains * num_samples, ...), but looking at per-chain metrics
-  # is the easiest way to determine where "stuck chains" occur, and it is nice
-  # to return parameters with a single batch dimension.
-  params = _filter_stuck_chains(params)
-  params = jax.tree.map(lambda x: x.reshape((-1,) + x.shape[2:]), params)
-  return params, {'noise_scale': params['params'].get('noise_scale', None)}
+    params = _filter_stuck_chains(params)
+    params = jax.tree.map(lambda x: x.reshape((-1,) + x.shape[2:]), params)
+    return params, {'noise_scale': params['params'].get('noise_scale', None)}
 
 
-def _chain_method_from_distributed(distributed: Union[int, str]) -> str:
-  """Map barrier-extraction distributed compatibility value to chain method."""
-  if isinstance(distributed, str):
-    if distributed not in ('sequential', 'vectorized', 'parallel'):
-      raise ValueError(
-          '`distributed` must be one of "sequential", "vectorized", '
-          f'"parallel", 0, 1, or 2; got {distributed!r}.'
-      )
-    return distributed
-  distribution_scheme = ['sequential', 'vectorized', 'parallel']
-  try:
-    return distribution_scheme[int(distributed)]
-  except (IndexError, TypeError, ValueError) as exc:
-    raise ValueError(
-        '`distributed` must be one of "sequential", "vectorized", "parallel", '
-        f'0, 1, or 2; got {distributed!r}.'
-    ) from exc
 
 
 def _plot_loss_fn(losses, ax=None, log_scale=True) -> plt.Figure:
@@ -510,35 +475,30 @@ def third_derivative_penalty_on_grid(
     y_scale=1.0,
     y_shift=0.0,
 ):
-  """Penalize the L2 norm of the third derivative on a fixed 1D grid.
+    """
+    Penalize the L2 norm of the 3rd derivative on a fixed 1D grid.
 
-  Args:
-    net: AutoBNN network.
-    params: Network parameter pytree.
-    x_grid: Normalized one-dimensional grid with shape `(M, 1)` or `(M,)`.
-      The grid must contain at least five approximately uniform points.
-    lam: Penalty multiplier.
-    use_sigma_space: If true, exponentiate the unnormalized output before
-      differentiating.
-    y_scale: Output normalization scale.
-    y_shift: Output normalization shift.
+    Assumes x_grid has shape (M, 1) and is approximately uniform.
+    net.apply(params, x_grid) returns normalized log-space prediction
+    if you are training as in your current script.
+    """
+    y = jnp.squeeze(net.apply(params, x_grid))   # shape (M,)
 
-  Returns:
-    Scalar penalty `lam * mean((d3 y / dx3) ** 2)`.
-  """
-  x = jnp.squeeze(x_grid)
-  if x.shape[0] < 5:
-    raise ValueError('Third-derivative penalty requires at least 5 grid points.')
+    # Undo output normalization if desired
+    y = y * y_scale + y_shift
 
-  y = jnp.squeeze(net.apply(params, x_grid))
-  y = y * y_scale + y_shift
+    # Optionally penalize in sigma-space instead of log-sigma-space
+    if use_sigma_space:
+        y = jnp.exp(y)
 
-  if use_sigma_space:
-    y = jnp.exp(y)
+    x = jnp.squeeze(x_grid)
+    h = x[1] - x[0]   # assumes uniform grid
 
-  h = x[1] - x[0]
+    # 5-point central stencil for d^3/dx^3:
+    # f'''(x_i) ≈ [f_{i-2} - 2f_{i-1} + 2f_{i+1} - f_{i+2}] / (2 h^3)
+    d3 = (y[:-4] - 2.0 * y[1:-3] + 2.0 * y[3:-1] - y[4:]) / (2.0 * h**3)
 
-  d3 = (y[:-4] - 2.0 * y[1:-3] + 2.0 * y[3:-1] - y[4:]) / (
-      2.0 * h**3
-  )
-  return lam * jnp.mean(d3**2)
+    # Approximate integral of (f''')^2 dx
+    penalty = jnp.mean(d3**2)
+
+    return lam * penalty

@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-# Modified for barrier-extraction: MCMC warmup/distribution controls and
-# optional third-derivative penalty kwargs.
 """Estimator classes for training BNN models using Bayeux."""
 
 from typing import Any, Mapping, Optional, Sequence, Union
@@ -235,56 +233,49 @@ class AutoBnnMapEstimator(_AutoBnnEstimator):
 
 
 class AutoBnnMCMCEstimator(_AutoBnnEstimator):
-  """Implementation of an MCMC estimator for the BNN.
+    def __init__(
+        self,
+        model_or_name,
+        likelihood_model,
+        seed,
+        width=50,
+        periods=(12.0,),
+        num_chains=128,
+        num_draws=8,
+        num_warmup=1000,
+        distributed=0,
+        likelihood_kwargs=None,
+        penalty_x_grid=None,
+        penalty_lambda=0.0,
+        penalty_use_sigma_space=False,
+        penalty_y_scale=1.0,
+        penalty_y_shift=0.0,
+        **unused_kwargs,
+    ):
+        super().__init__(
+            model_or_name=model_or_name,
+            likelihood_model=likelihood_model,
+            seed=seed,
+            width=width,
+            periods=periods,
+            likelihood_kwargs=likelihood_kwargs,
+        )
+        self.num_chain = num_chains
+        self.num_draws = num_draws
+        self.kwargs = {
+            'num_chains': num_chains,
+            'num_draws': num_draws,
+            'num_warmup': num_warmup,
+            'distributed': distributed,
+            'penalty_x_grid': penalty_x_grid,
+            'penalty_lambda': penalty_lambda,
+            'penalty_use_sigma_space': penalty_use_sigma_space,
+            'penalty_y_scale': penalty_y_scale,
+            'penalty_y_shift': penalty_y_shift,
+        }
 
-  The barrier-extraction fork adds sampler warmup/distribution controls and an
-  optional third-derivative penalty on a fixed grid. When `penalty_lambda <= 0`
-  or `penalty_x_grid is None`, upstream unpenalized behavior is preserved.
-  """
-
-  def __init__(
-      self,
-      model_or_name: Union[str, bnn.BNN],
-      likelihood_model: str,
-      seed: jax.Array,
-      width: int = 50,
-      periods: Sequence[ArrayLike] = (12.0,),
-      num_chains: int = 128,
-      num_draws: int = 8,
-      num_warmup: int = 1000,
-      distributed: Union[int, str] = 0,
-      likelihood_kwargs: Optional[Mapping[str, Any]] = None,
-      penalty_x_grid: Optional[jax.Array] = None,
-      penalty_lambda: float = 0.0,
-      penalty_use_sigma_space: bool = False,
-      penalty_y_scale: float = 1.0,
-      penalty_y_shift: float = 0.0,
-      **unused_kwargs,
-  ):
-    super().__init__(
-        model_or_name=model_or_name,
-        likelihood_model=likelihood_model,
-        seed=seed,
-        width=width,
-        periods=periods,
-        likelihood_kwargs=likelihood_kwargs,
-    )
-    self.num_chain = num_chains
-    self.num_draws = num_draws
-    self.kwargs = {
-        'num_chains': num_chains,
-        'num_draws': num_draws,
-        'num_warmup': num_warmup,
-        'distributed': distributed,
-        'penalty_x_grid': penalty_x_grid,
-        'penalty_lambda': penalty_lambda,
-        'penalty_use_sigma_space': penalty_use_sigma_space,
-        'penalty_y_scale': penalty_y_scale,
-        'penalty_y_shift': penalty_y_shift,
-    }
-
-    self.diagnostics_ = None
-    self._fit = training_util.fit_bnn_mcmc
+        self.diagnostics_ = None
+        self._fit = training_util.fit_bnn_mcmc
 
 
 class AutoBnnVIEstimator(_AutoBnnEstimator):
